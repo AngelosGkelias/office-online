@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -57,7 +58,7 @@ class CliTestCase(unittest.TestCase):
         self.onedrive = self.root / "fake-onedrive"
         self.onedrive.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, os, sys\n"
+            "import json, os, sys, zipfile\n"
             "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
             "def value(name):\n"
@@ -80,7 +81,10 @@ class CliTestCase(unittest.TestCase):
             "if '--download-only' in args:\n"
             "    target = Path(value('--syncdir')) / value('--single-directory') / 'Report.docx'\n"
             "    target.parent.mkdir(parents=True, exist_ok=True)\n"
-            "    target.write_text(os.environ.get('FAKE_DOWNLOAD_TEXT', 'downloaded'), encoding='utf-8')\n"
+            "    body = os.environ.get('FAKE_DOWNLOAD_TEXT', 'downloaded')\n"
+            "    with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED) as zf:\n"
+            "        zf.writestr('[Content_Types].xml', '<Types/>')\n"
+            "        zf.writestr('word/document.xml', f'<w:document>{body}</w:document>')\n"
             "    raise SystemExit(0)\n"
             "if '--upload-only' in args:\n"
             "    raise SystemExit(0)\n"
@@ -329,7 +333,11 @@ class DaemonEndToEndTests(CliTestCase):
         # socket.  The daemon must treat that EOF as a final save for the bound
         # session even though no tab_closed request was delivered.
         saved = self.wait_for_session(session["session_id"], "saved", timeout=15)
-        self.assertEqual(document.read_text(encoding="utf-8"), self.env["FAKE_DOWNLOAD_TEXT"])
+        with zipfile.ZipFile(document, "r") as archive:
+            self.assertIn(
+                self.env["FAKE_DOWNLOAD_TEXT"],
+                archive.read("word/document.xml").decode("utf-8"),
+            )
         self.assertEqual(saved["result_path"], str(document.resolve()))
         backups = [
             path

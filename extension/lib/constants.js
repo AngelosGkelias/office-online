@@ -45,10 +45,10 @@ export const RECONNECT_DELAYS_MS = Object.freeze([
 export const NATIVE_REQUEST_TIMEOUT_MS = 20000;
 
 /** How long the bridge page waits for the backend to publish a session URL. */
-export const BRIDGE_TIMEOUT_MS = 25000;
+export const BRIDGE_TIMEOUT_MS = 120000;
 
 /** Poll interval while the bridge waits for a session to become ready. */
-export const BRIDGE_POLL_INTERVAL_MS = 500;
+export const BRIDGE_POLL_INTERVAL_MS = 250;
 
 /**
  * Requesting status shortly after a mutation lets the worker observe

@@ -6,6 +6,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -19,6 +20,7 @@ from office_online_backend.native import (
 from office_online_backend.onedrive import OneDriveService
 from office_online_backend.sessions import Session, SessionStore
 from office_online_backend.util import (
+    copy_file_atomic,
     copy_file_verified,
     extension_bridge_url,
     extension_id_is_valid,
@@ -28,6 +30,7 @@ from office_online_backend.util import (
     resolve_document_path,
     sanitize_onedrive_filename,
     url_from_link_output,
+    validate_ooxml_document,
 )
 
 EXTENSION_ID = "a" * 32
@@ -385,6 +388,73 @@ class OneDriveServiceTests(TemporaryEnvironment):
         self.assertEqual(kwargs["timeout"], service.setup_timeout)
         profile = (self.paths.onedrive_config_dir / "config").read_text()
         self.assertIn(f'sync_dir = "{self.paths.drive_dir}"\n', profile)
+
+
+class OoxmlAndMetadataTests(TemporaryEnvironment):
+    def _write_zip(self, name: str, entries: dict[str, bytes]) -> Path:
+        path = self.root / name
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for member, payload in entries.items():
+                archive.writestr(member, payload)
+        return path
+
+    def test_validate_ooxml_accepts_valid_docx_xlsx_pptx(self):
+        for name, part in (
+            ("a.docx", "word/document.xml"),
+            ("b.xlsx", "xl/workbook.xml"),
+            ("c.pptx", "ppt/presentation.xml"),
+        ):
+            path = self._write_zip(
+                name,
+                {"[Content_Types].xml": b"<Types/>", part: b"<root/>"},
+            )
+            validate_ooxml_document(path)
+
+    def test_validate_ooxml_rejects_non_zip_missing_parts_and_wrong_type(self):
+        html = self.root / "error.docx"
+        html.write_text("<html>login</html>", encoding="utf-8")
+        with self.assertRaises(BackendError):
+            validate_ooxml_document(html)
+
+        no_types = self._write_zip("missing_types.docx", {"word/document.xml": b"<doc/>"})
+        with self.assertRaises(BackendError):
+            validate_ooxml_document(no_types)
+
+        wrong_type = self._write_zip(
+            "mismatch.docx",
+            {"[Content_Types].xml": b"<Types/>", "xl/workbook.xml": b"<wb/>"},
+        )
+        with self.assertRaises(BackendError):
+            validate_ooxml_document(wrong_type)
+
+        # Corrupted CRC inside an otherwise well-formed zip is rejected.
+        corrupt = self._write_zip(
+            "corrupt.docx",
+            {"[Content_Types].xml": b"<Types/>", "word/document.xml": b"hello world" * 10},
+        )
+        raw = bytearray(corrupt.read_bytes())
+        raw[-30] ^= 0xFF
+        corrupt.write_bytes(bytes(raw))
+        with self.assertRaises(BackendError):
+            validate_ooxml_document(corrupt)
+
+    def test_copy_file_atomic_preserves_destination_xattrs_when_supported(self):
+        if not (hasattr(os, "setxattr") and hasattr(os, "getxattr")):
+            self.skipTest("xattrs unavailable on this platform")
+        destination = self.root / "dest.docx"
+        source = self.root / "src.docx"
+        destination.write_bytes(b"old")
+        source.write_bytes(b"new")
+        try:
+            os.setxattr(destination, "user.office_online_test", b"keep-me")
+        except OSError:
+            self.skipTest("filesystem does not support user xattrs")
+        copy_file_atomic(source, destination, mode=0o600, preserve_metadata=True)
+        self.assertEqual(destination.read_bytes(), b"new")
+        self.assertEqual(
+            os.getxattr(destination, "user.office_online_test"),
+            b"keep-me",
+        )
 
 
 if __name__ == "__main__":

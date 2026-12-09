@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -24,6 +26,19 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def make_ooxml(text: str = "body", suffix: str = ".docx") -> bytes:
+    parts = {
+        ".docx": "word/document.xml",
+        ".xlsx": "xl/workbook.xml",
+        ".pptx": "ppt/presentation.xml",
+    }
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr(parts[suffix.lower()], f"<doc>{text}</doc>")
+    return buffer.getvalue()
+
+
 class FakeOneDrive:
     upload_timeout = 5.0
     link_timeout = 2.0
@@ -35,7 +50,7 @@ class FakeOneDrive:
         self.authenticated = True
         self.upload_error = None
         self.download_error = None
-        self.download_bytes = b"cloud version"
+        self.download_bytes = make_ooxml("cloud version")
         self.upload_started = threading.Event()
         self.upload_gate = None
 
@@ -83,6 +98,7 @@ class FakeLauncher:
 
 class BackendTestCase(unittest.TestCase):
     retry_initial = 60.0
+    post_save_recheck_delays = ()
 
     def setUp(self):
         self._temporary = tempfile.TemporaryDirectory(prefix="office-online-service-")
@@ -121,6 +137,7 @@ class BackendTestCase(unittest.TestCase):
             save_grace_seconds=0.05,
             retry_initial_seconds=self.retry_initial,
             retry_max_seconds=0.2,
+            post_save_recheck_delays=self.post_save_recheck_delays,
         )
 
     def tearDown(self):
@@ -130,7 +147,9 @@ class BackendTestCase(unittest.TestCase):
             self._patch.stop()
             self._temporary.cleanup()
 
-    def document(self, name="Report.docx", content=b"original"):
+    def document(self, name="Report.docx", content=None):
+        if content is None:
+            content = make_ooxml("original", Path(name).suffix)
         path = self.root / name
         path.write_bytes(content)
         return path
@@ -156,10 +175,13 @@ class BackendTestCase(unittest.TestCase):
 
 
 class OpenTests(BackendTestCase):
-    def test_open_uploads_before_launching_ready_bridge(self):
+    def test_open_launches_bridge_while_uploading(self):
         observed = []
-        self.launcher.callback = lambda session_id: observed.append(
-            self.store.snapshot(session_id)
+        gate = threading.Event()
+        self.onedrive.upload_gate = gate
+        self.launcher.callback = lambda session_id: (
+            observed.append(self.store.snapshot(session_id)),
+            gate.set(),
         )
         document = self.document()
         sessions = self.open(document)
@@ -168,8 +190,8 @@ class OpenTests(BackendTestCase):
         self.assertTrue(session["url"].startswith("https://tenant.sharepoint.com/"))
         self.assertEqual(len(self.onedrive.uploads), 1)
         self.assertEqual(len(self.launcher.launched), 1)
-        self.assertEqual(observed[0].state, "editing")
-        self.assertTrue(observed[0].url)
+        self.assertEqual(observed[0].state, "opening")
+        self.assertIsNone(observed[0].url)
         working = Path(self.store.snapshot(session["session_id"]).working_path)
         self.assertTrue(working.is_file())
         self.assertFalse(working.is_symlink())
@@ -238,44 +260,123 @@ class OpenTests(BackendTestCase):
 
 class SaveTests(BackendTestCase):
     def test_manual_save_backs_up_and_atomically_replaces_original(self):
-        document = self.document(content=b"original")
+        original_bytes = make_ooxml("original")
+        edit_one = make_ooxml("cloud edit one")
+        edit_two = make_ooxml("cloud edit two")
+        document = self.document(content=original_bytes)
         session = self.open(document)[-1]
-        self.onedrive.download_bytes = b"cloud edit one"
+        self.onedrive.download_bytes = edit_one
         self.backend.request_save(session["session_id"], finish=False)
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).result_path is not None
         )
         current = self.store.snapshot(session["session_id"])
         self.assertEqual(current.state, "editing")
-        self.assertEqual(document.read_bytes(), b"cloud edit one")
-        self.assertEqual(current.local_hash, sha(b"cloud edit one"))
+        self.assertEqual(document.read_bytes(), edit_one)
+        self.assertEqual(current.local_hash, sha(edit_one))
         self.assertEqual(current.result_path, str(document.resolve()))
-        self.assertEqual(Path(current.working_path).read_bytes(), b"cloud edit one")
+        self.assertEqual(Path(current.working_path).read_bytes(), edit_one)
         backups = self.backup_files()
         self.assertEqual(len(backups), 1)
-        self.assertEqual(backups[0].read_bytes(), b"original")
+        self.assertEqual(backups[0].read_bytes(), original_bytes)
         self.assertEqual(len(self.onedrive.uploads), 1)
 
-        self.onedrive.download_bytes = b"cloud edit two"
+        self.onedrive.download_bytes = edit_two
         self.backend.request_save(session["session_id"], finish=False)
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).local_hash
-            == sha(b"cloud edit two")
+            == sha(edit_two)
         )
-        self.assertEqual(document.read_bytes(), b"cloud edit two")
+        self.assertEqual(document.read_bytes(), edit_two)
         self.assertEqual(self.store.snapshot(session["session_id"]).state, "editing")
         self.assertEqual(len(self.onedrive.uploads), 1)
 
-    def test_final_save_ends_tracking_and_notifies(self):
-        document = self.document(content=b"original")
+    def test_identical_download_skips_backup_and_rewrite(self):
+        original_bytes = make_ooxml("unchanged")
+        document = self.document(content=original_bytes)
+        before_stat = document.stat()
         session = self.open(document)[-1]
-        self.onedrive.download_bytes = b"final cloud"
+        self.onedrive.download_bytes = original_bytes
+        self.backend.request_save(session["session_id"], finish=True)
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "saved"
+        )
+        after_stat = document.stat()
+        self.assertEqual(after_stat.st_ino, before_stat.st_ino)
+        self.assertEqual(after_stat.st_mtime_ns, before_stat.st_mtime_ns)
+        self.assertEqual(self.backup_files(), [])
+        self.assertEqual(document.read_bytes(), original_bytes)
+
+    def test_corrupt_and_mismatched_downloads_do_not_touch_original(self):
+        original_bytes = make_ooxml("original")
+        document = self.document(content=original_bytes)
+        session = self.open(document)[-1]
+
+        self.onedrive.download_bytes = b"<html><body>Sign in</body></html>"
+        self.backend.request_save(session["session_id"], finish=False)
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "error"
+        )
+        self.assertEqual(document.read_bytes(), original_bytes)
+        self.assertEqual(self.backup_files(), [])
+        self.assertIn(
+            "not a valid Office document",
+            self.store.snapshot(session["session_id"]).error,
+        )
+
+        # Wrong Office document type (.xlsx returned for a .docx) is also rejected.
+        self.onedrive.download_bytes = make_ooxml("wrong type", suffix=".xlsx")
+        self.backend.retry(session["session_id"])
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "error"
+            and "word/document.xml" in (self.store.snapshot(session["session_id"]).error or "")
+        )
+        self.assertEqual(document.read_bytes(), original_bytes)
+        self.assertEqual(self.backup_files(), [])
+
+        # Once a valid .docx arrives, retry succeeds cleanly.
+        valid_cloud = make_ooxml("valid cloud")
+        self.onedrive.download_bytes = valid_cloud
+        self.backend.retry(session["session_id"])
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "editing"
+        )
+        self.assertEqual(document.read_bytes(), valid_cloud)
+
+    def test_hard_linked_original_writes_conflict_sibling_instead_of_breaking_links(self):
+        original_bytes = make_ooxml("original")
+        cloud_bytes = make_ooxml("cloud edit")
+        document = self.document(content=original_bytes)
+        hard_link = self.root / "HardLink.docx"
+        os.link(document, hard_link)
+        before_ino = document.stat().st_ino
+
+        session = self.open(document)[-1]
+        self.onedrive.download_bytes = cloud_bytes
+        self.backend.request_save(session["session_id"], finish=False)
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "conflict"
+        )
+        current = self.store.snapshot(session["session_id"])
+        self.assertEqual(document.stat().st_ino, before_ino)
+        self.assertEqual(hard_link.stat().st_ino, before_ino)
+        self.assertEqual(document.read_bytes(), original_bytes)
+        sibling = Path(current.result_path)
+        self.assertNotEqual(sibling, document)
+        self.assertEqual(sibling.read_bytes(), cloud_bytes)
+        self.assertIn("hard links", current.error.lower())
+
+    def test_final_save_ends_tracking_and_notifies(self):
+        final_bytes = make_ooxml("final cloud")
+        document = self.document(content=make_ooxml("original"))
+        session = self.open(document)[-1]
+        self.onedrive.download_bytes = final_bytes
         self.backend.request_save(session["session_id"], finish=True)
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).state == "saved"
         )
         current = self.store.snapshot(session["session_id"])
-        self.assertEqual(document.read_bytes(), b"final cloud")
+        self.assertEqual(document.read_bytes(), final_bytes)
         self.assertIsNone(current.tab_id)
         self.assertIsNotNone(current.last_saved_at)
         self.assertTrue(
@@ -283,29 +384,34 @@ class SaveTests(BackendTestCase):
         )
 
     def test_external_change_preserves_original_and_writes_sibling(self):
-        document = self.document(content=b"original")
+        original_bytes = make_ooxml("original")
+        external_bytes = make_ooxml("external edit")
+        cloud_bytes = make_ooxml("cloud copy")
+        document = self.document(content=original_bytes)
         session = self.open(document)[-1]
-        document.write_bytes(b"external edit")
-        self.onedrive.download_bytes = b"cloud copy"
+        document.write_bytes(external_bytes)
+        self.onedrive.download_bytes = cloud_bytes
         self.backend.request_save(session["session_id"], finish=False)
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).state == "conflict"
         )
         current = self.store.snapshot(session["session_id"])
-        self.assertEqual(document.read_bytes(), b"external edit")
+        self.assertEqual(document.read_bytes(), external_bytes)
         sibling = Path(current.result_path)
         self.assertNotEqual(sibling, document)
         self.assertTrue(sibling.is_file())
-        self.assertEqual(sibling.read_bytes(), b"cloud copy")
-        self.assertEqual(current.local_hash, sha(b"original"))
+        self.assertEqual(sibling.read_bytes(), cloud_bytes)
+        self.assertEqual(current.local_hash, sha(original_bytes))
         self.assertTrue(self.backup_files())
-        self.assertEqual(self.backup_files()[0].read_bytes(), b"external edit")
+        self.assertEqual(self.backup_files()[0].read_bytes(), external_bytes)
         self.assertTrue(
             any("conflict" in title.lower() for title, _, _ in self.notifications)
         )
 
     def test_download_failure_does_not_touch_original_and_retry_recovers(self):
-        document = self.document(content=b"original")
+        original_bytes = make_ooxml("original")
+        recovered_bytes = make_ooxml("recovered cloud")
+        document = self.document(content=original_bytes)
         session = self.open(document)[-1]
         self.onedrive.download_error = OneDriveError("simulated download failure")
         self.backend.request_save(session["session_id"], finish=False)
@@ -313,7 +419,7 @@ class SaveTests(BackendTestCase):
             lambda: self.store.snapshot(session["session_id"]).state == "error"
         )
         current = self.store.snapshot(session["session_id"])
-        self.assertEqual(document.read_bytes(), b"original")
+        self.assertEqual(document.read_bytes(), original_bytes)
         self.assertIn("simulated download failure", current.error)
         self.assertIsNone(current.result_path)
         self.assertEqual(self.backup_files(), [])
@@ -323,49 +429,54 @@ class SaveTests(BackendTestCase):
         uploads_before_retry = len(self.onedrive.uploads)
 
         self.onedrive.download_error = None
-        self.onedrive.download_bytes = b"recovered cloud"
+        self.onedrive.download_bytes = recovered_bytes
         self.backend.retry(session["session_id"])
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).state == "editing"
         )
-        self.assertEqual(document.read_bytes(), b"recovered cloud")
+        self.assertEqual(document.read_bytes(), recovered_bytes)
         self.assertEqual(len(self.onedrive.uploads), uploads_before_retry)
 
     def test_tab_closed_queues_final_save(self):
-        document = self.document(content=b"original")
+        closed_bytes = make_ooxml("closed final")
+        document = self.document(content=make_ooxml("original"))
         session = self.open(document)[-1]
-        self.onedrive.download_bytes = b"closed final"
+        self.onedrive.download_bytes = closed_bytes
         self.backend.tab_closed(session["session_id"])
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).state == "saved"
         )
-        self.assertEqual(document.read_bytes(), b"closed final")
+        self.assertEqual(document.read_bytes(), closed_bytes)
         self.assertTrue(
             any("save complete" in title.lower() for title, _, _ in self.notifications)
         )
 
     def test_native_connection_eof_saves_only_that_connections_sessions(self):
-        first_doc = self.document("First.docx", b"first original")
-        second_doc = self.document("Second.docx", b"second original")
+        first_original = make_ooxml("first original")
+        second_original = make_ooxml("second original")
+        eof_bytes = make_ooxml("saved on eof")
+        first_doc = self.document("First.docx", first_original)
+        second_doc = self.document("Second.docx", second_original)
         first = self.open(first_doc)[-1]
         second = self.open(second_doc)[-1]
         self.backend.bind("connection-a", first["session_id"], 11)
         self.backend.bind("connection-b", second["session_id"], 22)
-        self.onedrive.download_bytes = b"saved on eof"
+        self.onedrive.download_bytes = eof_bytes
         self.backend.connection_closed("connection-a")
         self.wait_until(
             lambda: self.store.snapshot(first["session_id"]).state == "saved"
         )
         self.assertEqual(self.store.snapshot(second["session_id"]).state, "editing")
-        self.assertEqual(first_doc.read_bytes(), b"saved on eof")
-        self.assertEqual(second_doc.read_bytes(), b"second original")
+        self.assertEqual(first_doc.read_bytes(), eof_bytes)
+        self.assertEqual(second_doc.read_bytes(), second_original)
         # Two initial uploads; the final save only downloads.
         self.assertEqual(len(self.onedrive.uploads), 2)
 
 
 class ReconnectTests(BackendTestCase):
     def test_reconnect_within_grace_cancels_final_save(self):
-        document = self.document(content=b"still editing")
+        still_editing = make_ooxml("still editing")
+        document = self.document(content=still_editing)
         session = self.open(document)[-1]
         self.backend.bind("connection-old", session["session_id"], 5)
         self.backend.connection_closed("connection-old")
@@ -374,7 +485,7 @@ class ReconnectTests(BackendTestCase):
         current = self.store.snapshot(session["session_id"])
         self.assertEqual(current.state, "editing")
         self.assertEqual(current.tab_id, 6)
-        self.assertEqual(document.read_bytes(), b"still editing")
+        self.assertEqual(document.read_bytes(), still_editing)
         self.assertEqual(self.onedrive.downloads, [])
 
 
@@ -382,8 +493,8 @@ class RecoveryTests(BackendTestCase):
     retry_initial = 0.05
 
     def test_restart_retries_saving_and_marks_editing_for_recovery(self):
-        saving_doc = self.document("Saving.docx", b"saving original")
-        editing_doc = self.document("Editing.docx", b"editing original")
+        saving_doc = self.document("Saving.docx", make_ooxml("saving original"))
+        editing_doc = self.document("Editing.docx", make_ooxml("editing original"))
         saving = self.open(saving_doc)[-1]
         editing = self.open(editing_doc)[-1]
         self.store.update(
@@ -404,26 +515,29 @@ class RecoveryTests(BackendTestCase):
             save_grace_seconds=0.05,
             retry_initial_seconds=0.05,
             retry_max_seconds=0.2,
+            post_save_recheck_delays=(),
         )
         self.backend = new_backend
-        self.onedrive.download_bytes = b"recovered final"
+        recovered_bytes = make_ooxml("recovered final")
+        self.onedrive.download_bytes = recovered_bytes
         new_backend.recover_startup()
         self.wait_until(
             lambda: new_store.snapshot(saving["session_id"]).state == "saved"
         )
-        self.assertEqual(saving_doc.read_bytes(), b"recovered final")
+        self.assertEqual(saving_doc.read_bytes(), recovered_bytes)
         self.assertEqual(len(self.onedrive.uploads), uploads_before)
         self.wait_until(
             lambda: new_store.snapshot(editing["session_id"]).state == "saved"
         )
-        self.assertEqual(editing_doc.read_bytes(), b"recovered final")
+        self.assertEqual(editing_doc.read_bytes(), recovered_bytes)
 
 
 class AutoRetryTests(BackendTestCase):
     retry_initial = 0.15
 
     def test_network_failure_is_retried_periodically(self):
-        document = self.document(content=b"original")
+        after_retry = make_ooxml("after retry")
+        document = self.document(content=make_ooxml("original"))
         session = self.open(document)[-1]
         self.onedrive.download_error = OneDriveError("transient network error")
         self.backend.request_save(session["session_id"], finish=False)
@@ -431,14 +545,94 @@ class AutoRetryTests(BackendTestCase):
             lambda: self.store.snapshot(session["session_id"]).state == "error"
         )
         self.onedrive.download_error = None
-        self.onedrive.download_bytes = b"after retry"
+        self.onedrive.download_bytes = after_retry
         self.wait_until(
             lambda: self.store.snapshot(session["session_id"]).state == "editing",
             timeout=5,
         )
-        self.assertEqual(document.read_bytes(), b"after retry")
+        self.assertEqual(document.read_bytes(), after_retry)
         # Recovery retries download first; they never re-upload a stale copy.
         self.assertEqual(len(self.onedrive.uploads), 1)
+
+
+class PostSaveRecheckTests(BackendTestCase):
+    post_save_recheck_delays = (0.05, 0.05)
+
+    def test_recheck_applies_late_cloud_flush_and_ignores_unchanged_followup(self):
+        original_bytes = make_ooxml("original")
+        late_flush_bytes = make_ooxml("late cloud flush")
+        document = self.document(content=original_bytes)
+        session = self.open(document)[-1]
+
+        # Initial final save grabs the still-unchanged cloud copy.
+        self.onedrive.download_bytes = original_bytes
+        self.backend.tab_closed(session["session_id"])
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "saved"
+        )
+        self.assertEqual(self.backup_files(), [])
+
+        # Office Online finishes flushing after tab close; first recheck catches it.
+        self.onedrive.download_bytes = late_flush_bytes
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).local_hash
+            == sha(late_flush_bytes)
+        )
+        self.assertEqual(document.read_bytes(), late_flush_bytes)
+        self.assertEqual(len(self.backup_files()), 1)
+        self.assertEqual(self.backup_files()[0].read_bytes(), original_bytes)
+        self.assertTrue(
+            any("updated local copy" in title.lower() for title, _, _ in self.notifications)
+        )
+
+        # Second recheck sees the same bytes and does not create a second backup.
+        self.wait_until(lambda: len(self.onedrive.downloads) >= 3)
+        self.assertEqual(len(self.backup_files()), 1)
+
+    def test_recheck_writes_conflict_copy_when_original_changed_locally(self):
+        original_bytes = make_ooxml("original")
+        local_edit_bytes = make_ooxml("local edit after close")
+        late_flush_bytes = make_ooxml("late cloud flush")
+        document = self.document(content=original_bytes)
+        session = self.open(document)[-1]
+
+        self.onedrive.download_bytes = original_bytes
+        self.backend.tab_closed(session["session_id"])
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "saved"
+        )
+
+        document.write_bytes(local_edit_bytes)
+        self.onedrive.download_bytes = late_flush_bytes
+        self.wait_until(
+            lambda: self.store.snapshot(session["session_id"]).state == "conflict"
+        )
+        current = self.store.snapshot(session["session_id"])
+        self.assertEqual(document.read_bytes(), local_edit_bytes)
+        sibling = Path(current.result_path)
+        self.assertNotEqual(sibling, document)
+        self.assertEqual(sibling.read_bytes(), late_flush_bytes)
+
+    def test_reopening_cancels_pending_recheck_for_same_document(self):
+        self.backend.shutdown()
+        self.post_save_recheck_delays = (0.3,)
+        self.backend = self.make_backend()
+
+        original_bytes = make_ooxml("original")
+        document = self.document(content=original_bytes)
+        first = self.open(document)[-1]
+        self.onedrive.download_bytes = original_bytes
+        self.backend.tab_closed(first["session_id"])
+        self.wait_until(
+            lambda: self.store.snapshot(first["session_id"]).state == "saved"
+        )
+        downloads_after_close = len(self.onedrive.downloads)
+
+        # Reopening cancels the old session's recheck timer.
+        second = self.open(document)[-1]
+        self.assertNotEqual(first["session_id"], second["session_id"])
+        time.sleep(0.45)
+        self.assertEqual(len(self.onedrive.downloads), downloads_after_close)
 
 
 if __name__ == "__main__":

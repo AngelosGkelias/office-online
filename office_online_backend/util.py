@@ -15,6 +15,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -26,6 +27,11 @@ PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 
 DOCUMENT_SUFFIXES = {".docx", ".pptx", ".xlsx"}
+_OOXML_REQUIRED_PARTS = {
+    ".docx": "word/document.xml",
+    ".xlsx": "xl/workbook.xml",
+    ".pptx": "ppt/presentation.xml",
+}
 EXTENSION_ID_RE = re.compile(r"^[a-p]{32}$")
 
 _MICROSOFT_HOST_SUFFIXES = (
@@ -231,6 +237,8 @@ def copy_file_atomic(
             os.fsync(writer.fileno())
         os.chmod(temporary_path, mode)
         if preserve_metadata:
+            if info is not None and stat.S_ISREG(info.st_mode):
+                _copy_xattrs(destination, temporary_path)
             os.utime(
                 temporary_path,
                 ns=(source_stat.st_atime_ns, source_stat.st_mtime_ns),
@@ -244,6 +252,58 @@ def copy_file_atomic(
             pass
         raise
     return digest.hexdigest(), copied
+
+
+def _copy_xattrs(source: Path, destination: Path) -> None:
+    """Best-effort copy of extended attributes from an existing regular file."""
+
+    if not (
+        hasattr(os, "listxattr")
+        and hasattr(os, "getxattr")
+        and hasattr(os, "setxattr")
+    ):
+        return
+    try:
+        names = os.listxattr(source, follow_symlinks=False)
+    except OSError:
+        return
+    for name in names:
+        try:
+            value = os.getxattr(source, name, follow_symlinks=False)
+            os.setxattr(destination, name, value, follow_symlinks=False)
+        except OSError:
+            continue
+
+
+def validate_ooxml_document(path: Path, expected_suffix: Optional[str] = None) -> None:
+    """Verify that *path* is an intact OOXML package matching *expected_suffix*."""
+
+    path = Path(path)
+    suffix = (expected_suffix if expected_suffix is not None else path.suffix).lower()
+    required_part = _OOXML_REQUIRED_PARTS.get(suffix)
+    label = suffix or "Office"
+    try:
+        with zipfile.ZipFile(path, "r") as archive:
+            names = {name.lstrip("/").lower() for name in archive.namelist()}
+            if "[content_types].xml" not in names:
+                raise BackendError(
+                    f"downloaded {label} file is missing [Content_Types].xml"
+                )
+            if required_part is not None and required_part not in names:
+                raise BackendError(
+                    f"downloaded {label} file does not contain {required_part}"
+                )
+            bad_member = archive.testzip()
+            if bad_member is not None:
+                raise BackendError(
+                    f"downloaded {label} file failed integrity check ({bad_member})"
+                )
+    except BackendError:
+        raise
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError) as error:
+        raise BackendError(
+            f"downloaded {label} file is not a valid Office document"
+        ) from error
 
 
 def copy_file_verified(source: Path, destination: Path, mode: int = PRIVATE_FILE_MODE) -> str:

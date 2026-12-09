@@ -38,6 +38,7 @@ from .util import (
     sanitize_onedrive_filename,
     sha256_file,
     utcnow_iso,
+    validate_ooxml_document,
 )
 
 LOGGER = logging.getLogger(__name__)
@@ -86,6 +87,7 @@ class SaveOutcome:
     sha256: str
     backup_path: Optional[str]
     message: Optional[str] = None
+    unchanged: bool = False
 
 
 class BackendService:
@@ -101,6 +103,7 @@ class BackendService:
         save_grace_seconds: float = 2.0,
         retry_initial_seconds: float = 5.0,
         retry_max_seconds: float = 300.0,
+        post_save_recheck_delays: Iterable[float] = (45.0, 135.0),
     ):
         self.paths = paths
         self.config = config
@@ -111,6 +114,9 @@ class BackendService:
         self.save_grace_seconds = max(0.0, save_grace_seconds)
         self.retry_initial_seconds = max(0.1, retry_initial_seconds)
         self.retry_max_seconds = max(self.retry_initial_seconds, retry_max_seconds)
+        self.post_save_recheck_delays = tuple(
+            float(delay) for delay in post_save_recheck_delays if float(delay) > 0
+        )
 
         self._lock = threading.RLock()
         self._open_lock = threading.Lock()
@@ -120,6 +126,7 @@ class BackendService:
         self._save_running: set[str] = set()
         self._disconnect_timers: dict[str, threading.Timer] = {}
         self._retry_timers: dict[str, threading.Timer] = {}
+        self._recheck_timers: dict[str, threading.Timer] = {}
         self._closing = False
         self._cleanup_timer: Optional[threading.Timer] = None
 
@@ -347,8 +354,12 @@ class BackendService:
                 return
 
             self._preflight()
+            self._cancel_rechecks_for_path(original)
             session = self._create_session(original)
             self.store.add(session)
+            # Launch the extension bridge tab immediately so browser startup
+            # and native-host wakeup overlap with the OneDrive upload.
+            self._launch_session(session, mark_error=True)
             future = self._worker.submit(self._initial_upload, session.session_id)
             timeout = (
                 float(getattr(self.onedrive, "upload_timeout", 1800.0))
@@ -380,7 +391,6 @@ class BackendService:
                     else "initial upload did not become ready"
                 )
                 raise BackendError(message)
-            self._launch_session(current, mark_error=True)
 
     def _preflight(self) -> None:
         if not extension_id_is_valid(self.config.extension_id):
@@ -620,6 +630,7 @@ class BackendService:
                     self._remove_from_connection_locked(current.bound_connection, session_id)
                     self._save_dirty.discard(session_id)
                     self._save_running.discard(session_id)
+                    self._schedule_recheck_locked(session_id, 0)
                     saved_now = True
                     notify_final = True
                 else:
@@ -685,6 +696,7 @@ class BackendService:
         actual_hash = sha256_file(downloaded.path)
         if actual_hash != downloaded.sha256:
             raise BackendError("downloaded file changed while it was being verified")
+        validate_ooxml_document(downloaded.path, Path(session.original_path).suffix)
         if downloaded.path.resolve() != working.resolve():
             # Case-only path difference: keep the canonical working copy in
             # sync with the database and with the bytes we are about to apply.
@@ -748,25 +760,37 @@ class BackendService:
         except OSError as error:
             raise BackendError(f"could not hash the original file: {error.strerror}") from error
 
-        backup_path = self._backup_original(session, original)
         expected_hash = session.local_hash
         mode = stat.S_IMODE(info.st_mode) or 0o600
 
         if current_hash == downloaded.sha256:
-            # The original already contains the cloud version (for example a
-            # user resolved a conflict by copying the downloaded sibling).
-            # Normalise it atomically; there is no content to lose.
-            copy_file_atomic(
-                downloaded.path,
-                original,
-                mode=mode,
-                preserve_metadata=True,
-            )
+            # The original already matches the cloud copy. Skip creating a
+            # redundant backup or rewriting the file so its inode, timestamps,
+            # extended attributes, and hard links stay intact.
             return SaveOutcome(
                 status="success",
                 result_path=str(original),
                 sha256=downloaded.sha256,
+                backup_path=session.backup_path,
+                unchanged=True,
+            )
+
+        backup_path = self._backup_original(session, original)
+
+        if info.st_nlink > 1:
+            proposed = conflict_sibling_path(original)
+            sibling, digest = copy_to_unique_sibling(
+                downloaded.path, original.parent, proposed, mode=mode
+            )
+            return SaveOutcome(
+                status="conflict",
+                result_path=str(sibling),
+                sha256=digest,
                 backup_path=backup_path,
+                message=(
+                    "The original file has multiple hard links and was left untouched "
+                    f"to avoid breaking them; the downloaded cloud copy is at {sibling}."
+                ),
             )
 
         if expected_hash and current_hash == expected_hash:
@@ -991,6 +1015,178 @@ class BackendService:
         if timer is not None:
             timer.cancel()
 
+    # -------------------------------------------------------- post-save recheck
+
+    def _schedule_recheck_locked(self, session_id: str, step: int) -> None:
+        self._cancel_recheck_locked(session_id)
+        if self._closing or step >= len(self.post_save_recheck_delays):
+            return
+        delay = self.post_save_recheck_delays[step]
+        timer = threading.Timer(delay, self._recheck_fired, args=(session_id, step))
+        timer.daemon = True
+        self._recheck_timers[session_id] = timer
+        timer.start()
+
+    def _cancel_recheck_locked(self, session_id: str) -> None:
+        timer = self._recheck_timers.pop(session_id, None)
+        if timer is not None:
+            timer.cancel()
+
+    def _cancel_rechecks_for_path(self, original: Path) -> None:
+        target = str(original)
+        with self._lock:
+            for session in self.store.snapshots():
+                if session.original_path == target:
+                    self._cancel_recheck_locked(session.session_id)
+
+    def _has_active_session_for_path(
+        self, original_path: str, *, exclude_session_id: str
+    ) -> bool:
+        for other in self.store.snapshots():
+            if other.session_id == exclude_session_id:
+                continue
+            if (
+                other.original_path == original_path
+                and other.state in {"opening", "editing", "saving", "error", "conflict"}
+            ):
+                return True
+        return False
+
+    def _recheck_fired(self, session_id: str, step: int) -> None:
+        with self._lock:
+            self._recheck_timers.pop(session_id, None)
+            if self._closing:
+                return
+            session = self.store.snapshot(session_id)
+            if (
+                session is None
+                or session.state != "saved"
+                or session.cloud_deleted_at
+                or self._has_active_session_for_path(
+                    session.original_path, exclude_session_id=session_id
+                )
+            ):
+                return
+            self._worker.submit(self._run_post_save_recheck, session_id, step)
+
+    def _run_post_save_recheck(self, session_id: str, step: int) -> None:
+        with self._lock:
+            if self._closing:
+                return
+            session = self.store.snapshot(session_id)
+            if (
+                session is None
+                or session.state != "saved"
+                or session.cloud_deleted_at
+                or not session.working_path
+                or not session.remote_dir
+                or not session.remote_relpath
+                or self._has_active_session_for_path(
+                    session.original_path, exclude_session_id=session_id
+                )
+            ):
+                return
+
+        working = Path(session.working_path)
+        if not _is_within(working, self.paths.drive_dir):
+            return
+
+        try:
+            downloaded = self.onedrive.download_session(
+                session.remote_dir,
+                Path(session.remote_relpath).name,
+                self.paths.drive_dir,
+            )
+            if not _is_within(downloaded.path, self.paths.drive_dir):
+                raise BackendError("OneDrive download escaped the private drive directory")
+            if not downloaded.path.is_file() or downloaded.path.is_symlink():
+                raise BackendError("OneDrive download is not a regular file")
+            actual_hash = sha256_file(downloaded.path)
+            if actual_hash != downloaded.sha256:
+                raise BackendError("downloaded file changed while it was being verified")
+            validate_ooxml_document(downloaded.path, Path(session.original_path).suffix)
+        except Exception as error:
+            LOGGER.warning(
+                "post-save recheck %d failed for session %s: %s",
+                step + 1,
+                session_id,
+                _safe_error(error),
+            )
+            with self._lock:
+                self._schedule_recheck_locked(session_id, step + 1)
+            return
+
+        if session.local_hash and downloaded.sha256 == session.local_hash:
+            with self._lock:
+                self._schedule_recheck_locked(session_id, step + 1)
+            return
+
+        if downloaded.path.resolve() != working.resolve():
+            try:
+                copy_file_atomic(
+                    downloaded.path,
+                    working,
+                    mode=0o600,
+                    preserve_metadata=True,
+                )
+            except Exception as error:
+                LOGGER.warning(
+                    "post-save recheck working sync failed for %s: %s",
+                    session_id,
+                    _safe_error(error),
+                )
+                with self._lock:
+                    self._schedule_recheck_locked(session_id, step + 1)
+                return
+
+        with self._lock:
+            current = self.store.snapshot(session_id)
+            if (
+                self._closing
+                or current is None
+                or current.state != "saved"
+                or current.cloud_deleted_at
+                or self._has_active_session_for_path(
+                    current.original_path, exclude_session_id=session_id
+                )
+            ):
+                return
+
+        try:
+            outcome = self._save_back(current, downloaded)
+        except Exception as error:
+            LOGGER.warning(
+                "post-save recheck save-back failed for %s: %s",
+                session_id,
+                _safe_error(error),
+            )
+            with self._lock:
+                self._schedule_recheck_locked(session_id, step + 1)
+            return
+
+        if outcome.status == "conflict":
+            self._handle_conflict(session_id, outcome)
+            return
+
+        with self._lock:
+            if self._closing:
+                return
+            self.store.update(
+                session_id,
+                last_saved_at=utcnow_iso(),
+                result_path=outcome.result_path,
+                backup_path=outcome.backup_path,
+                local_hash=outcome.sha256,
+            )
+            self._schedule_recheck_locked(session_id, step + 1)
+
+        if not outcome.unchanged:
+            self._notify(
+                "Office Online updated local copy",
+                f"{self._name(session_id)} received late cloud edits and was updated at {outcome.result_path}",
+                "normal",
+            )
+
     # -------------------------------------------------------------- connections
 
     def bind(self, connection_id: str, session_id: str, tab_id: int) -> list[dict[str, Any]]:
@@ -1102,11 +1298,14 @@ class BackendService:
             self._closing = True
             if self._cleanup_timer is not None:
                 self._cleanup_timer.cancel()
-            timers = list(self._retry_timers.values()) + list(
-                self._disconnect_timers.values()
+            timers = (
+                list(self._retry_timers.values())
+                + list(self._disconnect_timers.values())
+                + list(self._recheck_timers.values())
             )
             self._retry_timers.clear()
             self._disconnect_timers.clear()
+            self._recheck_timers.clear()
         for timer in timers:
             timer.cancel()
         self._worker.shutdown()
